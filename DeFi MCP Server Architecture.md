@@ -1,9 +1,9 @@
 # WOWMAX DeFi MCP Server — Technical Architecture
 
-**Version:** 1.1
-**Date:** June 2026
-**Status:** SCF Accelerator Submission
-**Authors:** Almir Salimov, Mikhail Mazurov
+**Version:** 1.1  
+**Date:** June 2026  
+**Status:** SCF Accelerator Submission  
+**Author:** Almir Salimov
 
 ---
 
@@ -110,7 +110,7 @@ Tools are divided into **read-only** (no transaction) and **write** (returns uns
 | `getLiquidityDepth` | WOWMAX API | Available liquidity per DEX |
 | `getOrderbook` | Horizon | SDEX orderbook snapshot |
 | `getPositions` | Horizon + Soroban RPC | Token balances + DeFi positions |
-| `getPnL` | Horizon + WOWMAX pipeline | Profit/loss over period |
+| `getPortfolioSummary` | Horizon + WOWMAX pipeline | Balances, activity summary, and estimated PnL where reliable data is available |
 | `getTransactionHistory` | Horizon | Recent activity with swap detection |
 | `getBlendPools` | Soroban RPC simulation | Pool list with APYs, utilization |
 | `getBlendRates` | Soroban RPC simulation | Best supply/borrow rates per token |
@@ -120,12 +120,14 @@ Tools are divided into **read-only** (no transaction) and **write** (returns uns
 | `compareYield` | Blend + DeFindex combined | Data comparison across yield sources |
 | `getAccountInfo` | Horizon | Balances, sequence, trustlines, signers, XLM reserve |
 
+Portfolio PnL is treated as an estimate unless cost basis, transfers, bridge flows, LP/vault positions, and pricing snapshots are available. Responses disclose the confidence level and methodology.
+
 **Write tools (return unsigned XDR + preview, never sign):**
 
 | Tool | Returns | Description |
 |------|---------|-------------|
 | `buildSwapTransaction` | Unsigned XDR + preview | Swap via WOWMAX aggregator |
-| `prepareBridgeTransfer` | Unsigned source-chain XDR + preview | Initiate bridge transfer |
+| `prepareBridgeTransfer` | Unsigned source-chain transaction payload + preview | Initiate bridge transfer; Stellar legs return XDR, non-Stellar legs return provider-specific transaction payloads |
 | `buildBlendSupply` | Unsigned XDR + preview | Supply to Blend pool |
 | `buildBlendWithdraw` | Unsigned XDR + preview | Withdraw from Blend pool |
 | `buildBlendBorrow` | Unsigned XDR + preview | Borrow from Blend pool |
@@ -205,10 +207,10 @@ These tools call the WOWMAX aggregation API. The routing engine — a modified A
 ```json
 {
   "route": [
-    {"from": "USDC", "to": "USDT", "dex": "soroswap", "pool": "0xabc...", "amountIn": "100", "amountOut": "99.95"},
-    {"from": "USDT", "to": "XLM", "dex": "sdex", "amountIn": "99.95", "amountOut": "588.42"}
+    {"from": "USDC", "to": "USDT", "dex": "sdex", "amountIn": "100", "amountOut": "99.96"},
+    {"from": "USDT", "to": "XLM", "dex": "sdex", "amountIn": "99.96", "amountOut": "588.42"}
   ],
-  "routeType": "mixed_not_supported_v1",
+  "routeType": "classic",
   "estimatedOutput": "588.42",
   "priceImpact": "0.12%",
   "networkFee": { "inclusionFee": "100", "resourceFee": "45230", "estimatedTotal": "0.0046 XLM" },
@@ -219,7 +221,7 @@ These tools call the WOWMAX aggregation API. The routing engine — a modified A
 }
 ```
 
-**Route type handling in v1:** Routes are separated by execution family — Classic PathPayment or Soroban contract invocation — to reduce execution complexity. The server selects the best-output family rather than mixing operation types in a single transaction. Future versions may support mixed-family transactions if Stellar protocol evolution permits efficient composition.
+**Route type handling in v1:** Routes are separated by execution family — Classic PathPayment or Soroban contract invocation — to reduce execution complexity. The server selects the best-output supported execution family rather than building mixed-family transactions in v1. Future versions may support mixed-family transaction planning if Stellar tooling and protocol composition make this safe and efficient.
 
 ### 3.2 Bridge Tools
 
@@ -233,7 +235,7 @@ These tools call the WOWMAX aggregation API. The routing engine — a modified A
 | `refundPath` | How to recover funds if transfer fails |
 | `destinationAsset` | Exact asset code + issuer on destination chain |
 
-**prepareBridgeTransfer** returns unsigned source-chain XDR. The server does not promise atomic cross-chain execution — bridges are inherently multi-step. Status tracking via `getBridgeStatus` provides state transitions: `submitted → source_confirmed → bridging → destination_pending → completed` (or `failed` with recovery instructions).
+**prepareBridgeTransfer** returns an unsigned source-chain transaction payload. When Stellar is the source or destination execution leg, the payload is Stellar XDR; when another chain is involved, the payload is provider-specific and clearly labeled. The server does not promise atomic cross-chain execution — bridges are inherently multi-step. Status tracking via `getBridgeStatus` provides state transitions: `submitted → source_confirmed → bridging → destination_pending → completed` (or `failed` with recovery instructions).
 
 ### 3.3 Stellar-Specific Transaction Details
 
@@ -251,11 +253,11 @@ These tools call the WOWMAX aggregation API. The routing engine — a modified A
 
 ### 4.1 Protocol Overview
 
-Blend v2 is a permissionless lending/borrowing protocol on Soroban. Each pool is an independent Soroban contract. This integration uses Soroban RPC simulation for all read operations (as recommended by Blend documentation) and builds unsigned Soroban transactions for writes.
+Blend v2 is a permissionless lending/borrowing protocol on Soroban. Each pool is an independent Soroban contract. This integration uses Soroban RPC simulation and Blend SDK-compatible read flows for pool data, and builds unsigned Soroban transactions for writes.
 
 ### 4.2 Read Operations
 
-All Blend reads use Soroban RPC `simulateTransaction` against the pool contract, not direct storage reads:
+Blend read tools use Soroban RPC simulation or Blend SDK-compatible read flows against pool contracts rather than relying on unsupported direct storage assumptions:
 
 | Tool | Contract Method | Returns |
 |------|----------------|---------|
@@ -263,7 +265,7 @@ All Blend reads use Soroban RPC `simulateTransaction` against the pool contract,
 | `getBlendRates` | Iterate pools supporting the token | Best supply/borrow APY with pool identification |
 | `getBlendPositions` | Simulate `get_positions(user)` per pool | Positions with accrued interest, health factor, liquidation threshold |
 
-**Rate model:** APYs are computed from on-chain pool state following Blend's official rate model, including base rate, slope, kink, jump slope, reserve factor, and emission rewards where applicable. The server does not simplify or approximate the model — it replicates the contract's rate calculation. Compounding assumptions and emission schedules are noted in the response.
+**Rate model:** APYs are computed from on-chain pool state following Blend's official rate model, including base rate, slope, kink, jump slope, reserve factor, and emission rewards where applicable. The server follows the protocol rate model and discloses the assumptions used in off-chain presentation. Compounding assumptions and emission schedules are noted in the response.
 
 **Health factor:** Computed as `weighted_collateral_value / weighted_liability_value` using the pool's collateral factors, liability factors, and oracle prices. The response includes the liquidation threshold so agents can assess risk.
 
@@ -317,7 +319,7 @@ DeFindex provides yield vault infrastructure on Soroban. The integration uses th
 | `buildVaultDeposit` | Simulate deposit → check Soroban authorization (not EVM-style approval) → build unsigned XDR → preview with projected position |
 | `buildVaultWithdraw` | Simulate withdrawal → verify available shares → build unsigned XDR → preview with expected output |
 
-Soroban authorization model: DeFindex vault contracts use Soroban's native `require_auth` pattern. The server includes the correct auth entries in the built transaction; the wallet signs the full transaction including auth.
+Soroban authorization model: DeFindex vault contracts use Soroban's native `require_auth` pattern. The server builds the transaction with the required authorization context; the user's wallet signs the full transaction and authorizes the contract invocation.
 
 ---
 
@@ -447,9 +449,10 @@ Read consistency: if primary RPC returns stale data (ledger gap > 5), failover t
 
 ### 11.1 npm Package
 
-Published as `@wowmax/defi-mcp` on npm:
+Planned npm package: `@wowmax/defi-mcp`
 
 ```bash
+# Planned package name after release
 npm install -g @wowmax/defi-mcp
 
 # Local (Claude Desktop)
@@ -514,8 +517,8 @@ Claude Desktop configuration:
 | 7-9 | Blend v2 write tools + DeFindex read/write tools | #2 (30%) |
 | 10-11 | compareYield + authentication + monitoring | |
 | 12-13 | SDK + documentation + testnet verification | #3 (40%) |
-| 14-15 | Mainnet deployment + production hardening | |
-| 16 | Professional user testing + fixes + v1.0 release | |
+| 14-15 | Mainnet deployment + production hardening + professional user testing | |
+| 16 | Fixes from user testing + v1.0 release | |
 
 ---
 
